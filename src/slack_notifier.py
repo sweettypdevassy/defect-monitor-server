@@ -19,6 +19,7 @@ class SlackNotifier:
     # Slack Workflow Builder rejects messages above its size limit, so long messages are split
     MAX_MESSAGE_CHARS = 3000
     PART_DELAY_SECONDS = 2
+    MAX_SUMMARY_CHARS = 110
     
     def __init__(self, webhook_url: str, default_channel: str = "#defect-notifications", config: Dict = None):
         self.webhook_url = webhook_url
@@ -177,9 +178,58 @@ class SlackNotifier:
         total_defects = total_untriaged + len(unique_soe_defects)
         defect_word = "Defect" if total_defects == 1 else "Defects"
         
-        message = f"⚠️ {total_defects} Untriaged {defect_word}\n\n"
-        message += f"Found {total_defects} untriaged {defect_word.lower()} across {len(components_data)} component(s).\n\n"
-        message += "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        header = f"⚠️ {total_defects} Untriaged {defect_word}\n\n"
+        header += f"Found {total_defects} untriaged {defect_word.lower()} across {len(components_data)} component(s).\n\n"
+        header += "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        
+        footer = ""
+        if self.dashboard_url:
+            footer += f"\n\n📊 View Dashboard: {self.dashboard_url}"
+        data_indicator = "🔄 Fresh Data" if data_source == "fresh" else "📦 Cached Data"
+        footer += f"\n\n{data_indicator} | Last Updated: {fetch_timestamp}"
+        prefix = ""
+        if data_source == "cached":
+            prefix = "⚠️ IBM RTC is unreachable - showing cached data, which may be outdated.\n\n"
+        
+        # Always send ONE message: use the richest level of detail that fits the size limit.
+        # (per-component defects, SOE defects, compact, ids-only)
+        limit = self.config.get('slack', {}).get('max_message_chars', self.MAX_MESSAGE_CHARS)
+        levels = [
+            (3, 5, "full"),     # original format
+            (3, 3, "compact"),  # link + shortened summary + one details line
+            (2, 2, "compact"),
+            (3, 3, "mini"),     # one line per defect: id, short summary, tag (no links)
+            (2, 2, "mini"),
+            (1, 1, "mini"),
+            (5, 5, "ids"),      # ids only
+        ]
+        for per_component, soe_count, mode in levels:
+            body, truncated = self._build_grouped_body(
+                components_data, soe_defects, per_component, soe_count, mode)
+            if truncated and mode != "full":
+                body += "\nℹ️ Showing only the top defects per component - open the dashboard for the full list.\n"
+            message = prefix + header + body + footer
+            if len(message) <= limit:
+                break
+        
+        # Send to Slack using simple format (Workflow Builder compatible)
+        # (only splits as a last resort if even the smallest level exceeds the limit)
+        self._post_message(message)
+        logger.info(f"✅ Sent grouped notification: {total_defects} total defects ({len(message)} chars)")
+    
+    @staticmethod
+    def _rtc_link(defect_id) -> str:
+        return f"https://wasrtc.hursley.ibm.com:9443/jazz/web/projects/WS-CD#action=com.ibm.team.workitem.viewWorkItem&id={defect_id}"
+    
+    def _build_grouped_body(self, components_data: Dict, soe_defects: List, per_component: int,
+                            soe_count: int, mode: str):
+        """Build the component + SOE sections. mode: full | compact | mini | ids.
+        Returns (text, truncated_anything)."""
+        message = ""
+        truncated = False
+        compact = mode == "compact"
+        mini = mode == "mini"
+        ids_only = mode == "ids"
         
         # Add defects grouped by component
         for component_index, (component_name, component_data) in enumerate(components_data.items()):
@@ -189,89 +239,123 @@ class SlackNotifier:
             if component_defect_count == 0:
                 continue
             
-            message += f"📦 {component_name} ({component_defect_count} {('defect' if component_defect_count == 1 else 'defects')})\n\n"
+            count_label = f"{component_defect_count} {('defect' if component_defect_count == 1 else 'defects')}"
+            defects_to_show = untriaged_defects[:per_component]
             
-            # Show up to 5 defects per component
-            defects_to_show = untriaged_defects[:5]
+            if ids_only:
+                ids = ", ".join(f"#{d.get('id', 'N/A')}" for d in defects_to_show)
+                more = f" +{component_defect_count - len(defects_to_show)} more" if component_defect_count > len(defects_to_show) else ""
+                message += f"📦 {component_name} ({count_label}): {ids}{more}\n"
+                truncated = truncated or bool(more)
+                continue
+            
+            if mini:
+                message += f"📦 {component_name} ({count_label})\n"
+                for defect in defects_to_show:
+                    summary_text = str(defect.get('summary', 'N/A')).replace("<br/>", "").replace("Test Failure: ", "").strip()
+                    if len(summary_text) > 70:
+                        summary_text = summary_text[:70].rstrip() + "..."
+                    tag = defect.get('suggested_tag')
+                    tag_text = f" [{tag}]" if tag and tag != 'unknown' else ""
+                    dup = defect.get('duplicate_info')
+                    dup_text = f" (dup of #{dup.get('duplicate_id')})" if dup and dup.get('is_duplicate') else ""
+                    message += f"  • #{defect.get('id', 'N/A')}: {summary_text}{tag_text}{dup_text}\n"
+                if component_defect_count > per_component:
+                    truncated = True
+                    message += f"  ... +{component_defect_count - per_component} more\n"
+                message += "\n"
+                continue
+            
+            message += f"📦 {component_name} ({count_label})\n\n"
             
             for index, defect in enumerate(defects_to_show):
                 defect_id = defect.get('id', 'N/A')
-                defect_link = f"https://wasrtc.hursley.ibm.com:9443/jazz/web/projects/WS-CD#action=com.ibm.team.workitem.viewWorkItem&id={defect_id}"
                 
-                message += f"{index + 1}. Defect #{defect_id}: {defect_link}\n"
-                message += f"   Summary: {defect.get('summary', 'N/A')}\n"
-                
-                # Add duplicate detection info if available
-                duplicate_info = defect.get('duplicate_info')
-                if duplicate_info and duplicate_info.get('is_duplicate'):
-                    dup_id = duplicate_info.get('duplicate_id')
-                    similarity = duplicate_info.get('similarity', 0.0)
-                    similarity_pct = int(similarity * 100)
+                if compact:
+                    summary_text = str(defect.get('summary', 'N/A')).replace("<br/>", "").strip()
+                    if len(summary_text) > self.MAX_SUMMARY_CHARS:
+                        summary_text = summary_text[:self.MAX_SUMMARY_CHARS].rstrip() + "..."
+                    message += f"{index + 1}. Defect #{defect_id}: {self._rtc_link(defect_id)}\n"
+                    message += f"   {summary_text}\n"
+                    details = []
+                    duplicate_info = defect.get('duplicate_info')
+                    if duplicate_info and duplicate_info.get('is_duplicate'):
+                        similarity_pct = int(duplicate_info.get('similarity', 0.0) * 100)
+                        details.append(f"🔄 Possible duplicate of #{duplicate_info.get('duplicate_id')} ({similarity_pct}%)")
+                    suggested_tag = defect.get('suggested_tag')
+                    if suggested_tag and suggested_tag != 'unknown':
+                        confidence_pct = int(defect.get('suggestion_confidence', 0.0) * 100)
+                        details.append(f"🤖 {suggested_tag} ({confidence_pct}%)")
+                    if details:
+                        message += f"   {' | '.join(details)}\n"
+                else:
+                    message += f"{index + 1}. Defect #{defect_id}: {self._rtc_link(defect_id)}\n"
+                    message += f"   Summary: {defect.get('summary', 'N/A')}\n"
                     
-                    dup_link = f"https://wasrtc.hursley.ibm.com:9443/jazz/web/projects/WS-CD#action=com.ibm.team.workitem.viewWorkItem&id={dup_id}"
+                    # Add duplicate detection info if available
+                    duplicate_info = defect.get('duplicate_info')
+                    if duplicate_info and duplicate_info.get('is_duplicate'):
+                        dup_id = duplicate_info.get('duplicate_id')
+                        similarity_pct = int(duplicate_info.get('similarity', 0.0) * 100)
+                        message += f"   🔄 Possible Duplicate of #{dup_id} ({similarity_pct}% similar): {self._rtc_link(dup_id)}\n"
                     
-                    message += f"   🔄 Possible Duplicate of #{dup_id} ({similarity_pct}% similar): {dup_link}\n"
-                
-                # Add AI-suggested tag if available
-                suggested_tag = defect.get('suggested_tag')
-                if suggested_tag and suggested_tag != 'unknown':
-                    confidence = defect.get('suggestion_confidence', 0.0)
-                    reasoning = defect.get('suggestion_reasoning', '')
-                    confidence_pct = int(confidence * 100)
-                    
-                    # Use raw tag name (e.g., test_bug, product_bug, infrastructure_bug)
-                    message += f"   🤖 Suggested Tag: {suggested_tag} ({confidence_pct}% confidence)\n"
-                    if reasoning:
-                        message += f"   💡 Reason: {reasoning}\n"
+                    # Add AI-suggested tag if available
+                    suggested_tag = defect.get('suggested_tag')
+                    if suggested_tag and suggested_tag != 'unknown':
+                        confidence_pct = int(defect.get('suggestion_confidence', 0.0) * 100)
+                        reasoning = defect.get('suggestion_reasoning', '')
+                        # Use raw tag name (e.g., test_bug, product_bug, infrastructure_bug)
+                        message += f"   🤖 Suggested Tag: {suggested_tag} ({confidence_pct}% confidence)\n"
+                        if reasoning:
+                            message += f"   💡 Reason: {reasoning}\n"
                 
                 if index < len(defects_to_show) - 1:
                     message += "\n"
             
-            if component_defect_count > 5:
-                remaining = component_defect_count - 5
-                message += f"\n... and {remaining} more defect(s) for {component_name}\n"
+            if component_defect_count > per_component:
+                truncated = True
+                message += f"\n... and {component_defect_count - per_component} more defect(s) for {component_name}\n"
             
             # Add separator between components
             if component_index < len(components_data) - 1 or len(soe_defects) > 0:
                 message += "\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         
         # Add SOE Triage overdue defects section if available (show all, even if duplicates)
-        if soe_defects and len(soe_defects) > 0:
-            message += f"📋 SOE Triage Overdue Defects ({len(soe_defects)})\n\n"
+        if soe_defects:
+            if ids_only or mini:
+                ids = ", ".join(f"#{d.get('id', 'N/A')}" for d in soe_defects[:soe_count])
+                more = f" +{len(soe_defects) - soe_count} more" if len(soe_defects) > soe_count else ""
+                message += f"\n📋 SOE Triage Overdue ({len(soe_defects)}): {ids}{more}\n"
+                truncated = truncated or bool(more)
+                return message, truncated
             
-            # Show up to 5 SOE defects
-            soe_defects_to_show = soe_defects[:5]
+            message += f"📋 SOE Triage Overdue Defects ({len(soe_defects)})\n\n"
+            soe_defects_to_show = soe_defects[:soe_count]
             
             for index, defect in enumerate(soe_defects_to_show):
                 defect_id = defect.get('id', 'N/A')
-                defect_link = f"https://wasrtc.hursley.ibm.com:9443/jazz/web/projects/WS-CD#action=com.ibm.team.workitem.viewWorkItem&id={defect_id}"
-                
-                message += f"{index + 1}. Defect #{defect_id}: {defect_link}\n"
-                message += f"   Summary: {defect.get('summary', 'N/A')}\n"
-                message += f"   Functional Area: {defect.get('functionalArea', 'N/A')}\n"
-                message += f"   Filed Against: {defect.get('filedAgainst', 'N/A')}\n"
-                message += f"   Owner: {defect.get('ownedBy', 'Unassigned')}\n"
-                message += f"   Created: {defect.get('creationDate', 'N/A')}\n"
+                message += f"{index + 1}. Defect #{defect_id}: {self._rtc_link(defect_id)}\n"
+                if compact:
+                    summary_text = str(defect.get('summary', 'N/A')).strip()
+                    if len(summary_text) > self.MAX_SUMMARY_CHARS:
+                        summary_text = summary_text[:self.MAX_SUMMARY_CHARS].rstrip() + "..."
+                    message += f"   {summary_text}\n"
+                    message += f"   {defect.get('functionalArea', 'N/A')} | Owner: {defect.get('ownedBy', 'Unassigned')} | Created: {defect.get('creationDate', 'N/A')}\n"
+                else:
+                    message += f"   Summary: {defect.get('summary', 'N/A')}\n"
+                    message += f"   Functional Area: {defect.get('functionalArea', 'N/A')}\n"
+                    message += f"   Filed Against: {defect.get('filedAgainst', 'N/A')}\n"
+                    message += f"   Owner: {defect.get('ownedBy', 'Unassigned')}\n"
+                    message += f"   Created: {defect.get('creationDate', 'N/A')}\n"
                 
                 if index < len(soe_defects_to_show) - 1:
                     message += "\n"
             
-            if len(soe_defects) > 5:
-                message += f"\n... and {len(soe_defects) - 5} more SOE overdue defect(s)\n"
+            if len(soe_defects) > soe_count:
+                truncated = True
+                message += f"\n... and {len(soe_defects) - soe_count} more SOE overdue defect(s)\n"
         
-        # Add dashboard link if available
-        if self.dashboard_url:
-            message += f"\n\n📊 View Dashboard: {self.dashboard_url}"
-        
-        # Add data source indicator at the end
-        data_indicator = "🔄 Fresh Data" if data_source == "fresh" else "📦 Cached Data"
-        message += f"\n\n{data_indicator} | Last Updated: {fetch_timestamp}"
-        if data_source == "cached":
-            message = "⚠️ IBM RTC is unreachable - showing cached data, which may be outdated.\n\n" + message
-        
-        # Send to Slack using simple format (Workflow Builder compatible)
-        self._post_message(message)
-        logger.info(f"✅ Sent grouped notification: {total_defects} total defects")
+        return message, truncated
     
     def _send_no_defects_notification(self, results: Dict):
         """Send notification when no untriaged defects found (Chrome extension format)"""
