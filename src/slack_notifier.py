@@ -6,6 +6,7 @@ Matches Chrome extension format for Workflow Builder compatibility
 
 import requests
 import logging
+import time
 from typing import Dict, List, Optional
 from datetime import datetime
 
@@ -17,6 +18,7 @@ class SlackNotifier:
     
     # Slack Workflow Builder rejects messages above its size limit, so long messages are split
     MAX_MESSAGE_CHARS = 3000
+    PART_DELAY_SECONDS = 2
     
     def __init__(self, webhook_url: str, default_channel: str = "#defect-notifications", config: Dict = None):
         self.webhook_url = webhook_url
@@ -24,32 +26,81 @@ class SlackNotifier:
         self.config = config or {}
         self.dashboard_url = self.config.get('dashboard', {}).get('public_url', '') if config else ''
     
+    def _split_blocks(self, message: str) -> List[str]:
+        """
+        Split a message into logical blocks (separated by blank lines) so a defect entry
+        is never cut in half. Separator lines and component headers are glued to the block
+        that follows them, and "... and N more" lines to the block before them.
+        """
+        blocks: List[str] = []
+        glue_to_next = ""
+        for raw in message.split("\n\n"):
+            block = raw.strip("\n")
+            if not block:
+                continue
+            first = block.lstrip()[:1]
+            if block.startswith("...") and blocks:
+                blocks[-1] += "\n\n" + block
+                continue
+            if first in ("━", "📦", "📋"):
+                glue_to_next += block + "\n\n"
+                # a block that is only a separator/header waits for its content;
+                # a header followed by content in the same block is complete
+                if "\n" in block and not set(block) <= {"━"}:
+                    blocks.append(glue_to_next.rstrip("\n"))
+                    glue_to_next = ""
+                continue
+            blocks.append(glue_to_next + block)
+            glue_to_next = ""
+        if glue_to_next:
+            blocks.append(glue_to_next.rstrip("\n"))
+        return blocks
+    
     def _split_message(self, message: str) -> List[str]:
-        """Split a message into chunks <= MAX_MESSAGE_CHARS, breaking on line boundaries"""
+        """Split a message into chunks <= MAX_MESSAGE_CHARS, keeping logical blocks intact"""
         chunks, current = [], ""
-        for line in message.splitlines(keepends=True):
-            while len(line) > self.MAX_MESSAGE_CHARS:  # single oversized line
-                if current:
+        for block in self._split_blocks(message):
+            # A single oversized block is cut on line boundaries as a last resort
+            pieces = [block]
+            if len(block) > self.MAX_MESSAGE_CHARS:
+                pieces, buf = [], ""
+                for line in block.splitlines(keepends=True):
+                    while len(line) > self.MAX_MESSAGE_CHARS:
+                        if buf:
+                            pieces.append(buf)
+                            buf = ""
+                        pieces.append(line[:self.MAX_MESSAGE_CHARS])
+                        line = line[self.MAX_MESSAGE_CHARS:]
+                    if len(buf) + len(line) > self.MAX_MESSAGE_CHARS:
+                        pieces.append(buf)
+                        buf = ""
+                    buf += line
+                if buf:
+                    pieces.append(buf)
+            for piece in pieces:
+                sep = "\n\n" if current else ""
+                if current and len(current) + len(sep) + len(piece) > self.MAX_MESSAGE_CHARS:
                     chunks.append(current)
-                    current = ""
-                chunks.append(line[:self.MAX_MESSAGE_CHARS])
-                line = line[self.MAX_MESSAGE_CHARS:]
-            if len(current) + len(line) > self.MAX_MESSAGE_CHARS:
-                chunks.append(current)
-                current = ""
-            current += line
+                    current, sep = "", ""
+                current += sep + piece
         if current:
             chunks.append(current)
         return chunks
     
     def _post_message(self, message: str):
-        """Post a message to the webhook, splitting it into several posts if it is too long"""
+        """
+        Post a message to the webhook, splitting it into several posts if it is too long.
+        Parts are sent sequentially with a short delay so Slack Workflow Builder, which
+        handles each trigger independently, delivers them in order.
+        """
         chunks = self._split_message(message)
         for i, chunk in enumerate(chunks, 1):
             if len(chunks) > 1:
                 chunk = f"(part {i}/{len(chunks)})\n{chunk}"
             response = requests.post(self.webhook_url, json={"message": chunk}, timeout=10)
             response.raise_for_status()
+            if i < len(chunks):
+                time.sleep(self.PART_DELAY_SECONDS)
     
     def send_defect_notification(self, results: Dict, component_channels: Optional[Dict] = None) -> bool:
         """
