@@ -148,27 +148,30 @@ class DefectScheduler:
                 
                 logger.info(f"✅ Scheduled all components fetch at {all_comp_time} {self.timezone}")
             
-            # Schedule weekly dashboard
-            dashboard_day = self.config.get("schedule", {}).get("weekly_dashboard_day", "monday")
-            dashboard_time = self.config.get("schedule", {}).get("weekly_dashboard_time", "11:00")
-            hour, minute = map(int, dashboard_time.split(":"))
-            
-            # Convert day name to number (0=Monday, 6=Sunday)
-            day_map = {
-                "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
-                "friday": 4, "saturday": 5, "sunday": 6
-            }
-            day_of_week = day_map.get(dashboard_day.lower(), 0)
-            
-            self.scheduler.add_job(
-                self.run_weekly_dashboard,
-                CronTrigger(day_of_week=day_of_week, hour=hour, minute=minute, timezone=self.timezone),
-                id="weekly_dashboard",
-                name="Weekly Dashboard Generation",
-                replace_existing=True
-            )
-            
-            logger.info(f"✅ Scheduled weekly dashboard on {dashboard_day} at {dashboard_time} {self.timezone}")
+            # Schedule global weekly dashboard (all components, default webhook)
+            if self.config.get("schedule", {}).get("weekly_dashboard_enabled", True):
+                dashboard_day = self.config.get("schedule", {}).get("weekly_dashboard_day", "monday")
+                dashboard_time = self.config.get("schedule", {}).get("weekly_dashboard_time", "11:00")
+                hour, minute = map(int, dashboard_time.split(":"))
+                
+                # Convert day name to number (0=Monday, 6=Sunday)
+                day_map = {
+                    "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+                    "friday": 4, "saturday": 5, "sunday": 6
+                }
+                day_of_week = day_map.get(dashboard_day.lower(), 0)
+                
+                self.scheduler.add_job(
+                    self.run_weekly_dashboard,
+                    CronTrigger(day_of_week=day_of_week, hour=hour, minute=minute, timezone=self.timezone),
+                    id="weekly_dashboard",
+                    name="Weekly Dashboard Generation",
+                    replace_existing=True
+                )
+                
+                logger.info(f"✅ Scheduled weekly dashboard on {dashboard_day} at {dashboard_time} {self.timezone}")
+            else:
+                logger.info("⏭️ Global weekly dashboard disabled (schedule.weekly_dashboard_enabled: false)")
             
             # Schedule data cleanup weekly
             self.scheduler.add_job(
