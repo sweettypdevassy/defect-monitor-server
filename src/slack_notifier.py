@@ -382,25 +382,92 @@ class SlackNotifier:
         response.raise_for_status()
         logger.info("✅ Sent 'no defects' notification")
     
+    def _fit_to_one_message(self, build) -> str:
+        """Build a message at increasing condensation levels (0 = full .. 3 = totals only)
+        and return the richest one that fits the size limit."""
+        limit = self.config.get('slack', {}).get('max_message_chars', self.MAX_MESSAGE_CHARS)
+        for level in range(4):
+            message = build(level)
+            if len(message) <= limit:
+                break
+        return message
+    
+    def _format_insights_compact(self, insights: Dict, level: int) -> str:
+        """Condensed insights. level 1: ids on one line per kind; 2: counts per component; 3: totals only."""
+        by_component = insights.get("by_component") or {"": insights}
+        message = "💡 Insights:\n"
+        total_groups = total_old = 0
+        has_duplicates = has_rare = False
+        
+        for component, comp_insights in by_component.items():
+            dups = comp_insights.get("duplicates") or []
+            rare = comp_insights.get("rare_defects") or []
+            if not dups and not rare:
+                continue
+            has_duplicates = has_duplicates or bool(dups)
+            has_rare = has_rare or bool(rare)
+            total_groups += len(dups)
+            total_old += len(rare)
+            if level >= 3:
+                continue
+            
+            name = f"📦 {component}" if component else "•"
+            if level == 2:
+                parts = []
+                if dups:
+                    parts.append(f"{len(dups)} duplicate group(s)")
+                if rare:
+                    parts.append(f"{len(rare)} old defect(s)")
+                message += f"{name}: {', '.join(parts)}\n"
+                continue
+            
+            if component:
+                message += f"\n{name}:\n"
+            for group in dups[:2]:
+                ids = [group["main_defect"]["id"]] + [d["id"] for d in group.get("similar_defects") or []]
+                message += f"  • Duplicates: {', '.join(f'#{i}' for i in ids)}\n"
+            if len(dups) > 2:
+                message += f"  • ... +{len(dups) - 2} more duplicate group(s)\n"
+            if rare:
+                shown = ", ".join(f"#{d['id']}" for d in rare[:5])
+                more = f" +{len(rare) - 5} more" if len(rare) > 5 else ""
+                message += f"  • Old / no recurrence ({len(rare)}): {shown}{more}\n"
+        
+        if level >= 3:
+            message += f"• {total_groups} duplicate group(s), {total_old} old defect(s) across the team\n"
+        elif total_groups == 0 and total_old == 0:
+            message += "• No specific insights available\n"
+        
+        if has_duplicates:
+            message += "\nℹ️ _If a defect is a duplicate, return it as a duplicate of the appropriate defect and then cancel it._\n"
+        if has_rare:
+            message += "ℹ️ _If a defect is invalid or hasn't occurred in a month, cancel it as unreproducible._\n"
+        message += "\n🔗 View defects in RTC: https://wasrtc.hursley.ibm.com:9443/jazz/web/projects/WS-CD\n"
+        return message
+    
     def send_dashboard_notification(self, dashboard_url: str, summary: Dict, insights: Optional[Dict] = None):
         """Send weekly dashboard notification with optional insights"""
         try:
             timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S IST')
             
-            message = "📊 Weekly Defect Dashboard\n\n"
-            message += "Weekly Summary:\n"
-            message += f"• Total Defects: {summary.get('total', 0)}\n"
-            message += f"• Untriaged: {summary.get('untriaged', 0)}\n"
-            message += f"• Week-over-Week Change: {summary.get('trend', 'N/A')}\n\n"
+            def build(level: int) -> str:
+                message = "📊 Weekly Defect Dashboard\n\n"
+                message += "Weekly Summary:\n"
+                message += f"• Total Defects: {summary.get('total', 0)}\n"
+                message += f"• Untriaged: {summary.get('untriaged', 0)}\n"
+                message += f"• Week-over-Week Change: {summary.get('trend', 'N/A')}\n\n"
+                
+                # Add insights if provided
+                if insights:
+                    message += self._format_insights(insights) if level == 0 else self._format_insights_compact(insights, level)
+                
+                if level > 0:
+                    message += "ℹ️ Condensed - see the dashboard for the full lists.\n"
+                message += f"📊 View Full Dashboard: {dashboard_url}\n\n"
+                message += f"Generated: {timestamp}"
+                return message
             
-            # Add insights if provided
-            if insights:
-                message += self._format_insights(insights)
-            
-            message += f"📊 View Full Dashboard: {dashboard_url}\n\n"
-            message += f"Generated: {timestamp}"
-            
-            self._post_message(message)
+            self._post_message(self._fit_to_one_message(build))
             
             logger.info("✅ Dashboard notification sent to Slack")
             return True
@@ -413,31 +480,41 @@ class SlackNotifier:
         """Send team-specific weekly dashboard notification with insights"""
         try:
             timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S IST')
-            
-            message = f"📊 Weekly Defect Dashboard - {team_name}\n\n"
-            
-            # Component-wise summary with tag breakdown
             component_breakdown = summary.get('components', [])
-            if component_breakdown:
-                message += "📦 Component Summary:\n"
-                for comp in component_breakdown:
-                    # Main line with total and untriaged
-                    message += f"• {comp['name']}: {comp['total']} defects ({comp['untriaged']} untriaged)\n"
-                    
-                    # Tag breakdown on next line
-                    test = comp.get('test_bugs', 0)
-                    product = comp.get('product_bugs', 0)
-                    infra = comp.get('infra_bugs', 0)
-                    message += f"  Tags: {test} test_bug, {product} product_bug, {infra} infrastructure_bug\n"
-                message += "\n"
             
-            # Add insights
-            message += self._format_insights(insights)
+            def build(level: int) -> str:
+                message = f"📊 Weekly Defect Dashboard - {team_name}\n\n"
+                
+                # Component-wise summary with tag breakdown
+                if component_breakdown:
+                    message += "📦 Component Summary:\n"
+                    if level >= 3:
+                        total = sum(c['total'] for c in component_breakdown)
+                        untriaged = sum(c['untriaged'] for c in component_breakdown)
+                        message += f"• {len(component_breakdown)} components: {total} defects ({untriaged} untriaged)\n"
+                    for comp in component_breakdown if level < 3 else []:
+                        test = comp.get('test_bugs', 0)
+                        product = comp.get('product_bugs', 0)
+                        infra = comp.get('infra_bugs', 0)
+                        if level == 0:
+                            # Main line with total and untriaged, tag breakdown on next line
+                            message += f"• {comp['name']}: {comp['total']} defects ({comp['untriaged']} untriaged)\n"
+                            message += f"  Tags: {test} test_bug, {product} product_bug, {infra} infrastructure_bug\n"
+                        else:
+                            message += (f"• {comp['name']}: {comp['total']} ({comp['untriaged']} untriaged)"
+                                        f" - {test} test, {product} product, {infra} infra\n")
+                    message += "\n"
+                
+                # Add insights
+                message += self._format_insights(insights) if level == 0 else self._format_insights_compact(insights, level)
+                
+                if level > 0:
+                    message += "ℹ️ Condensed - see the dashboard for the full lists.\n"
+                message += f"📊 View Full Dashboard: {dashboard_url}\n\n"
+                message += f"Generated: {timestamp}"
+                return message
             
-            message += f"📊 View Full Dashboard: {dashboard_url}\n\n"
-            message += f"Generated: {timestamp}"
-            
-            self._post_message(message)
+            self._post_message(self._fit_to_one_message(build))
             
             logger.info(f"✅ Team dashboard notification sent for {team_name}")
             return True
