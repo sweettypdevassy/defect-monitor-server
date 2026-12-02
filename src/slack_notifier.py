@@ -15,11 +15,41 @@ logger = logging.getLogger(__name__)
 class SlackNotifier:
     """Handles sending notifications to Slack (Workflow Builder compatible)"""
     
+    # Slack Workflow Builder rejects messages above its size limit, so long messages are split
+    MAX_MESSAGE_CHARS = 3000
+    
     def __init__(self, webhook_url: str, default_channel: str = "#defect-notifications", config: Dict = None):
         self.webhook_url = webhook_url
         self.default_channel = default_channel
         self.config = config or {}
         self.dashboard_url = self.config.get('dashboard', {}).get('public_url', '') if config else ''
+    
+    def _split_message(self, message: str) -> List[str]:
+        """Split a message into chunks <= MAX_MESSAGE_CHARS, breaking on line boundaries"""
+        chunks, current = [], ""
+        for line in message.splitlines(keepends=True):
+            while len(line) > self.MAX_MESSAGE_CHARS:  # single oversized line
+                if current:
+                    chunks.append(current)
+                    current = ""
+                chunks.append(line[:self.MAX_MESSAGE_CHARS])
+                line = line[self.MAX_MESSAGE_CHARS:]
+            if len(current) + len(line) > self.MAX_MESSAGE_CHARS:
+                chunks.append(current)
+                current = ""
+            current += line
+        if current:
+            chunks.append(current)
+        return chunks
+    
+    def _post_message(self, message: str):
+        """Post a message to the webhook, splitting it into several posts if it is too long"""
+        chunks = self._split_message(message)
+        for i, chunk in enumerate(chunks, 1):
+            if len(chunks) > 1:
+                chunk = f"(part {i}/{len(chunks)})\n{chunk}"
+            response = requests.post(self.webhook_url, json={"message": chunk}, timeout=10)
+            response.raise_for_status()
     
     def send_defect_notification(self, results: Dict, component_channels: Optional[Dict] = None) -> bool:
         """
@@ -189,10 +219,7 @@ class SlackNotifier:
             message = "⚠️ IBM RTC is unreachable - showing cached data, which may be outdated.\n\n" + message
         
         # Send to Slack using simple format (Workflow Builder compatible)
-        payload = {"message": message}
-        
-        response = requests.post(self.webhook_url, json=payload, timeout=10)
-        response.raise_for_status()
+        self._post_message(message)
         logger.info(f"✅ Sent grouped notification: {total_defects} total defects")
     
     def _send_no_defects_notification(self, results: Dict):
@@ -238,10 +265,7 @@ class SlackNotifier:
             message += f"📊 View Full Dashboard: {dashboard_url}\n\n"
             message += f"Generated: {timestamp}"
             
-            payload = {"message": message}
-            
-            response = requests.post(self.webhook_url, json=payload, timeout=10)
-            response.raise_for_status()
+            self._post_message(message)
             
             logger.info("✅ Dashboard notification sent to Slack")
             return True
@@ -278,10 +302,7 @@ class SlackNotifier:
             message += f"📊 View Full Dashboard: {dashboard_url}\n\n"
             message += f"Generated: {timestamp}"
             
-            payload = {"message": message}
-            
-            response = requests.post(self.webhook_url, json=payload, timeout=10)
-            response.raise_for_status()
+            self._post_message(message)
             
             logger.info(f"✅ Team dashboard notification sent for {team_name}")
             return True
